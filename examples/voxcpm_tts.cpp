@@ -51,6 +51,8 @@ struct Options {
     bool retry_badcase = false;
     int retry_badcase_max_times = 3;
     float retry_badcase_ratio_threshold = 6.0f;
+    uint32_t seed = 0;
+    bool seed_set = false;
 };
 
 struct WavData {
@@ -312,6 +314,7 @@ void print_usage(const char* argv0) {
               << "  --retry-badcase\n"
               << "  --retry-badcase-max-times INT (default: 3)\n"
               << "  --retry-badcase-ratio-threshold FLOAT (default: 6.0)\n"
+              << "  --seed INT (default: random)\n"
               << "  --backend {cpu|cuda|vulkan|auto} (default: cpu)\n"
               << "  --threads INT (default: 4)\n"
               << "  --stream\n"
@@ -351,6 +354,9 @@ Options parse_args(int argc, char** argv) {
             options.retry_badcase_max_times = std::stoi(require_value("--retry-badcase-max-times"));
         } else if (arg == "--retry-badcase-ratio-threshold") {
             options.retry_badcase_ratio_threshold = std::stof(require_value("--retry-badcase-ratio-threshold"));
+        } else if (arg == "--seed") {
+            options.seed = static_cast<uint32_t>(std::stoul(require_value("--seed")));
+            options.seed_set = true;
         } else if (arg == "--backend") {
             options.backend = parse_backend_type(require_value("--backend"));
         } else if (arg == "--threads") {
@@ -1330,7 +1336,14 @@ int main(int argc, char** argv) {
                                          options.cfg_value);
             }
 
-            std::mt19937 rng(std::random_device{}());
+            const uint32_t effective_seed = options.seed_set
+                ? options.seed + static_cast<uint32_t>(attempt)
+                : std::random_device{}();
+            if (options.seed_set) {
+                std::cerr << "Using fixed seed: " << effective_seed
+                          << (attempt > 0 ? " (retry offset applied)" : "") << "\n";
+            }
+            std::mt19937 rng(effective_seed);
             std::vector<float> generated_steps;
             generated_steps.reserve(static_cast<size_t>(max_len) * patch_size * feat_dim);
             std::vector<float> noise;
