@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <nlohmann/json.hpp>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -51,6 +52,7 @@ struct Options {
     bool retry_badcase = false;
     int retry_badcase_max_times = 3;
     float retry_badcase_ratio_threshold = 6.0f;
+    bool batch = false;
     uint32_t seed = 0;
     bool seed_set = false;
 };
@@ -314,6 +316,7 @@ void print_usage(const char* argv0) {
               << "  --retry-badcase\n"
               << "  --retry-badcase-max-times INT (default: 3)\n"
               << "  --retry-badcase-ratio-threshold FLOAT (default: 6.0)\n"
+              << "  --batch (keep model and reference loaded; read one JSON job per stdin line: text, output, seed, cfg; print ok per job)\n"
               << "  --seed INT (default: random)\n"
               << "  --backend {cpu|cuda|vulkan|auto} (default: cpu)\n"
               << "  --threads INT (default: 4)\n"
@@ -354,6 +357,8 @@ Options parse_args(int argc, char** argv) {
             options.retry_badcase_max_times = std::stoi(require_value("--retry-badcase-max-times"));
         } else if (arg == "--retry-badcase-ratio-threshold") {
             options.retry_badcase_ratio_threshold = std::stof(require_value("--retry-badcase-ratio-threshold"));
+        } else if (arg == "--batch") {
+            options.batch = true;
         } else if (arg == "--seed") {
             options.seed = static_cast<uint32_t>(std::stoul(require_value("--seed")));
             options.seed_set = true;
@@ -377,10 +382,10 @@ Options parse_args(int argc, char** argv) {
         }
     }
 
-    if (options.text.empty()) {
+    if (options.text.empty() && !options.batch) {
         fail("--text is required");
     }
-    if (options.output_path.empty()) {
+    if (options.output_path.empty() && !options.batch) {
         fail("--output is required");
     }
     if (options.model_path.empty()) {
@@ -1144,14 +1149,20 @@ PreparedInputs prepare_inputs(const Options& options,
 
     if (!options.reference_audio_path.empty()) {
         prepared.has_reference_audio = true;
-        prepared.reference_feat = load_audio_features(options.reference_audio_path,
-                                                      PaddingMode::Right,
-                                                      audio_vae,
-                                                      backend,
-                                                      patch_size,
-                                                      feat_dim,
-                                                      patch_len,
-                                                      "reference");
+        static std::string cached_reference_path;
+        static std::vector<float> cached_reference_feat;
+        if (cached_reference_path != options.reference_audio_path) {
+            cached_reference_feat = load_audio_features(options.reference_audio_path,
+                                                        PaddingMode::Right,
+                                                        audio_vae,
+                                                        backend,
+                                                        patch_size,
+                                                        feat_dim,
+                                                        patch_len,
+                                                        "reference");
+            cached_reference_path = options.reference_audio_path;
+        }
+        prepared.reference_feat = cached_reference_feat;
         prepared.reference_audio_length =
             static_cast<int>(prepared.reference_feat.size() / static_cast<size_t>(patch_size * feat_dim));
     }
@@ -1237,7 +1248,7 @@ int main(int argc, char** argv) {
     using namespace voxcpm;
 
     try {
-        const Options options = parse_args(argc, argv);
+        Options options = parse_args(argc, argv);
         constexpr int kStreamingPrefixLen = 4;
         const bool log_memory = env_flag_enabled("VOXCPM_LOG_MEMORY_BREAKDOWN");
         const bool log_decode_memory = env_flag_enabled("VOXCPM_LOG_DECODE_MEMORY");
@@ -1281,6 +1292,20 @@ int main(int argc, char** argv) {
         const int encode_patch_len = patch_size * audio_vae.config().hop_length();
         const int decode_patch_len = patch_size * audio_vae.config().decode_hop_length();
 
+        for (std::string job_line;;) {
+        if (options.batch) {
+            if (!std::getline(std::cin, job_line)) {
+                return 0;
+            }
+            const auto job = nlohmann::json::parse(job_line);
+            options.text = job.at("text").get<std::string>();
+            options.output_path = job.at("output").get<std::string>();
+            options.seed = job.at("seed").get<uint32_t>();
+            options.seed_set = true;
+            options.cfg_value = job.at("cfg").get<float>();
+            runtime.reset_request_state();
+            backend.reset_request_state();
+        }
         // Detailed timing breakdown
         const auto encode_start = std::chrono::steady_clock::now();
         std::string effective_text = options.text;
@@ -1566,7 +1591,11 @@ int main(int argc, char** argv) {
                   << "  Without AudioVAE:        " << rtf_model_only << "\n"
                   << "  Without AudioVAE Encode: " << rtf_without_encode << "  (model + decode)\n"
                   << "  Full pipeline:           " << rtf_total << "\n";
-        return 0;
+        if (!options.batch) {
+            return 0;
+        }
+        std::cout << "ok" << std::endl;
+        }
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return 1;
